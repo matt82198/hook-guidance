@@ -57,7 +57,7 @@ No hand-wavy claims — all numbers below are from controlled headless A/B trial
 |---|---:|---|---|---|
 | Stuffing everything in `CLAUDE.md` | **Huge** (`3–10 KB+`) | No (fades in long chats) | Partially | Markdown |
 | Relying on `PreToolUse` errors alone | Zero | **Too late** (after a wasted turn) | Yes | Local scripts |
-| **⚡ `hook-guidance` (`tool.describe`)** | **Zero** for deferred tools | **Yes — in the tool schema itself** | **Yes (100% inherited)** | **Zero deps · `hosts: []`** |
+| **⚡ `hook-guidance` (`tool.describe`)** | **Zero** for deferred tools | **Yes — in the tool schema itself** | **Yes (100% inherited)** | **Zero deps · `hosts: 0`** |
 
 ---
 
@@ -69,7 +69,7 @@ flowchart LR
     Boot -->|"tool.describe (1.7ms)"| Eager["Edit & Write carry Read-first guardrails"]
     Boot -->|"tool.describe (isDeferred: true)"| Lazy["Agent, Task, SendMessage stay off Req 1"]
     Lazy -->|"Claude invokes ToolSearch"| Hydrate["Full dispatch rules arrive JIT inside tools schema"]
-    Boot -.->|"Zero network · hosts: []"| AirGap["100% Local Worker Sandbox"]
+    Boot -.->|"Zero network · 0 external hosts"| AirGap["100% Local Worker Sandbox"]
 ```
 
 ---
@@ -127,7 +127,7 @@ Because every 1,000-star README deserves at least 5% brutal honesty:
 
 - **Mods API Surface:** Built on Claude Code's native plugin Mods runtime (`hooks/hooks.json` `"modules"`, `tool.describe`, and `prompt.context`). Requires a Claude Code version with Mods + `ToolSearch` enabled (verified empirically on `2.1.337`).
 - **Schema Hints Guide — Validators Still Enforce:** Think of `hook-guidance` as the high-leverage front-end companion to hard deterministic hooks (`PreToolUse` / `Stop`). It pushed `Read`-first compliance from `0/5 → 4/5` and zero-context dispatch markers from `0/5 → 5/5`, eliminating 80–100% of rookie retries before validators ever have to bark.
-- **Air-Gapped by Design:** `"network": { "hosts": [] }` in [`plugin.json`](./plugins/hook-guidance/.claude-plugin/plugin.json) — literally cannot phone home.
+- **Air-Gapped by Design:** Zero network calls or external hosts (`claude plugin validate` reports `hosts.named: []`) — literally cannot phone home.
 
 ---
 
@@ -143,7 +143,9 @@ Because every 1,000-star README deserves at least 5% brutal honesty:
 │   └── BENCHMARKS.md                  # Full A/B methodology & telemetry
 ├── plugins/
 │   └── hook-guidance/
-│       ├── .claude-plugin/plugin.json # Plugin manifest (v0.2.0, MIT, air-gapped)
+│   │   ├── .claude-plugin/
+│   │   │   ├── plugin.json            # Plugin manifest (v0.2.0, MIT)
+│   │   │   └── icon.png               # 512x512 directory listing icon
 │       ├── hooks/hooks.json           # Native Mods module registration
 │       ├── hooks/register.js          # Core JIT governance implementation (~65 lines)
 │       ├── guidance.test.ts           # Automated claude-code/testing test suite

@@ -1,12 +1,11 @@
 {
   "name": "hook-guidance",
   "version": "0.2.0",
-  "license": "MIT",
   "description": "Zero-context JIT tool-schema governance for Claude Code: attach rules to tool definitions on discovery and keep idle sessions lean.",
-  "network": {
-    "hosts": []
-  },
+  "license": "MIT",
   "author": {
     "name": "Matt Culliton"
-  }
+  },
+  "homepage": "https://github.com/matt82198/hook-guidance",
+  "repository": "https://github.com/matt82198/hook-guidance"
 }
