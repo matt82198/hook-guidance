@@ -1,16 +1,16 @@
 {
   "name": "hook-guidance",
   "owner": {
-    "name": "Mattt"
+    "name": "Matt Culliton"
   },
   "plugins": [
     {
       "name": "hook-guidance",
       "source": "./plugins/hook-guidance",
-      "description": "Show operating rules when Claude discovers the tools they govern."
+      "description": "Zero-context JIT behavioral governance for Claude Code: attach rules directly to tool schemas on discovery."
     }
   ],
   "metadata": {
-    "description": "Zero-context hook guidance: rules attach to a tool's description when the tool is discovered."
+    "description": "Zero-context, Just-In-Time (JIT) behavioral governance for Claude Code built on native Mods API events."
   }
 }
