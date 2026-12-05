@@ -1,0 +1,11 @@
+{
+  "name": "hook-guidance",
+  "version": "0.1.0",
+  "description": "Show operating rules when Claude discovers the tools they govern.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Mattt"
+  }
+}

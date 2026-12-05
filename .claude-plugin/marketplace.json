@@ -1,0 +1,16 @@
+{
+  "name": "hook-guidance",
+  "owner": {
+    "name": "Mattt"
+  },
+  "plugins": [
+    {
+      "name": "hook-guidance",
+      "source": "./plugins/hook-guidance",
+      "description": "Show operating rules when Claude discovers the tools they govern."
+    }
+  ],
+  "metadata": {
+    "description": "Zero-context hook guidance: rules attach to a tool's description when the tool is discovered."
+  }
+}
