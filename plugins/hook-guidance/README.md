@@ -1,7 +1,27 @@
-# Hook guidance
+# hook-guidance (`v0.2.0`)
 
-Claude sees one evidence reminder in the first model request after startup or a context rebuild. When it discovers Agent, Task or SendMessage through ToolSearch, the tool description includes the corresponding usage hint before Claude composes the call. The dispatch tools share one hint. Existing enforcement hooks continue to decide whether a particular call or claim is supported.
+Claude Code Mods plugin implementing **zero-context, Just-In-Time (JIT) behavioral governance**:
 
-From a checkout of this marketplace, run `claude plugin marketplace add .` and `claude plugin install hook-guidance@checkpoint-tools --scope user`. Start a fresh conversation or reload the plugin and clear the conversation. The plugin uses the native `tool.describe` and `prompt.context` module events and requests deferred placement for its three built-ins. This delivery path requires a host and model configuration that support tool search. A host that keeps tool definitions eager can include their hints in its first request.
+- **`tool.describe` (Deferred via `ToolSearch`):** `Agent`, `Task`, `SendMessage` (`isDeferred: true`) — zero upfront context tokens when idle; full dispatch discipline arrives automatically in the expanded schema upon discovery.
+- **`tool.describe` (Eager file-safety hints):** `Edit`, `Write` (native placement preserved) — clarifies why `Read` is required before `Edit` or overwriting `Write`, cutting blind-edit habits right at call composition.
+- **`prompt.context`:** Appends a single idempotent `claim-binding` invariant on startup / clear / rebuild.
 
-To cover another action, add its built-in tool name and short instruction to the table in `hooks/register.js` and exercise it in `guidance.test.ts`. Each tool keeps its original description, and its hint is appended after it as a separate paragraph. Detailed policy and live worker state stay with their owning hooks. Run `claude plugin test plugins/hook-guidance` from the repository root.
+## Quick Install
+
+```bash
+claude plugin marketplace add matt82198/hook-guidance
+claude plugin install hook-guidance@hook-guidance --scope user
+```
+
+Then **restart Claude Code** (plugin modules load once at process startup; `/clear` alone does not load newly installed mods).
+
+## Validate & Test Locally
+
+```bash
+claude plugin validate plugins/hook-guidance
+claude plugin test plugins/hook-guidance
+```
+
+## Customization
+
+Edit the top-level maps in [`hooks/register.js`](./hooks/register.js) (`DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`) and update [`guidance.test.ts`](./guidance.test.ts).

@@ -1,11 +1,12 @@
 {
   "name": "hook-guidance",
-  "version": "0.1.0",
-  "description": "Show operating rules when Claude discovers the tools they govern.",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "Zero-context JIT tool-schema governance for Claude Code: attach rules to tool definitions on discovery and keep idle sessions lean.",
   "network": {
     "hosts": []
   },
   "author": {
-    "name": "Mattt"
+    "name": "Matt Culliton"
   }
 }
