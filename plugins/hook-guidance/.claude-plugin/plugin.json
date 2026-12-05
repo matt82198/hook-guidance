@@ -1,8 +1,8 @@
 {
   "name": "hook-guidance",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "license": "MIT",
-  "description": "Zero-context JIT tool-schema governance for Claude Code: attach rules to tool definitions on discovery and keep idle sessions lean.",
+  "description": "Zero-context JIT tool-schema governance for Claude Code: attach dispatch, Read-first, and shell hard-stop rules on tool discovery plus targeted unread-file Read cues.",
   "network": {
     "hosts": []
   },

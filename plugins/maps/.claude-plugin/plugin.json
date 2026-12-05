@@ -1,0 +1,12 @@
+{
+  "name": "maps",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Just-In-Time codebase map discovery for Claude Code: dynamically surface verified project map paths and headings on Agent/Task discovery with zero boot bloat.",
+  "network": {
+    "hosts": []
+  },
+  "author": {
+    "name": "Matt Culliton"
+  }
+}
