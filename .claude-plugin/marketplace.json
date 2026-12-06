@@ -7,10 +7,15 @@
     {
       "name": "hook-guidance",
       "source": "./plugins/hook-guidance",
-      "description": "Zero-context JIT behavioral governance for Claude Code: attach rules directly to tool schemas on discovery."
+      "description": "Zero-context JIT behavioral governance for Claude Code: attach dispatch, Read-first, and shell hard-stop rules to tool schemas plus targeted unread-file Read cues."
+    },
+    {
+      "name": "maps",
+      "source": "./plugins/maps",
+      "description": "Just-In-Time codebase map discovery for Claude Code: dynamically surface verified project map paths and headings on Agent/Task discovery with zero boot bloat."
     }
   ],
   "metadata": {
-    "description": "Zero-context, Just-In-Time (JIT) behavioral governance for Claude Code built on native Mods API events."
+    "description": "Zero-context, Just-In-Time (JIT) behavioral governance and codebase map discovery for Claude Code built on native Mods API events."
   }
 }
