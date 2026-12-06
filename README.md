@@ -22,7 +22,7 @@
 
 | Plugin | Version | What It Does | Req 1 Boot Overhead |
 |---|---:|---|---:|
-| **[`hook-guidance`](./plugins/hook-guidance/README.md)** | `0.4.0` | Deferred `Agent`/`Task`/`SendMessage` dispatch + worker routing; eager `Edit`/`Write` Read-first guardrails; eager `Bash`/`PowerShell` hard-stop guardrails; `tool.call` targeted unread-file `Read` cues; `prompt.context` `claim-binding` invariant. | **Zero** for deferred tools; crisp 1–3 line eager rules |
+| **[`hook-guidance`](./plugins/hook-guidance/README.md)** | `0.5.0` | Deferred `Agent`/`Task`/`SendMessage` dispatch + worker routing; eager `Edit`/`Write` Read-first & `Bash`/`PowerShell` hard-stops; `tool.call` unread-file `Read` cues; **bounded adaptive hook-rule learning (`mode: auto \| observe \| off`)**; `prompt.context` `claim-binding` invariant. | **Zero** for deferred tools; crisp 1–3 line eager rules |
 | **[`maps`](./plugins/maps/README.md)** | `0.1.0` | Dynamically discovers existing workspace maps (`CLAUDE.md`, `AGENTS.md`, `docs/SYSTEM-MAP.md`, `docs/ARCHITECTURE.md`, optional `.claude/maps.json`) and surfaces top `## ` headings on deferred `Agent` / `Task` discovery. | **Zero** (`isDeferred: true`) |
 
 ---
@@ -35,11 +35,12 @@ Every orchestrator and engineering team hits the exact same wall with AI coding 
 2. Those instructions bloat every conversation by **tens of kilobytes** — even when the session just wants to read a file or run `pytest`.
 3. Worse, once context grows past 50k–100k tokens, **lost-in-the-middle syndrome** kicks in: the rules sit silently at turn 0 while the model hallucinates blind edits or destructive shell calls at turn 18, gets blocked by a `PreToolUse` validator (or worse, runs the command if unblocked), and burns turns retrying.
 
-**`hook-guidance` (`0.4.0`) + `maps` (`0.1.0`) move rules and map pointers out of system prompts and straight onto the tool definitions themselves:**
+**`hook-guidance` (`0.5.0`) + `maps` (`0.1.0`) move rules and map pointers out of system prompts and straight onto the tool definitions themselves:**
 
 - **Idle sessions pay `0` extra bytes for dispatch, routing, or map rules.** `Agent`, `Task`, and `SendMessage` stay **deferred behind `ToolSearch`** until Claude decides to orchestrate — at which point dispatch discipline, worker routing, and live workspace map headings arrive **inside the tool schema**, inches from token generation.
 - **`Edit` and `Write` carry crisp Read-first guardrails** right in their schemas, paired with a **`tool.call` unread-file cue** that notices when `Bash`, `PowerShell`, or `Grep` inspected an existing file that hasn't had a `Read` yet (tracked per conversation and `agentId`).
 - **`Bash` and `PowerShell` carry eager hard-stop guardrails** (`npm publish`, `git push --force`/history rewrite, production deploys, spending money, unrecoverable mass deletes, weakening/bypassing safety gates, external outreach) so workers stop and confirm with the user first.
+- **Bounded adaptive hook-rule learning (`0.5.0`, `mode: "auto" | "observe" | "off"`):** Captures recurring `PreToolUse` / `tool.call` denials across sessions in plugin `$.store`, extracts sanitized `HINT:` rules (`<= 160` chars, paths/SHAs/UUIDs/secrets stripped), and snapshots promoted `Learned hook rules: ...` once at `session.start` (`<= 3` rules and `<= 350 B` per tool) — **100% prompt-cache invariant** within every session. Override via `HOOK_GUIDANCE_LEARN` or `.claude/hook-guidance.json`.
 - **`prompt.context` drops a single `1-line` evidence invariant (`claim-binding`)** on context rebuild — **not a multi-kilobyte manual.**
 - **`CAPABILITIES` exports** let downstream boot scripts detect active plugin features fail-closed before shrinking resident boot sections.
 
@@ -69,6 +70,7 @@ No hand-wavy claims — all numbers below are from controlled headless A/B trial
 | **Slice 4 — Compact Push-Deferred Notice** | `—` | Pointer-only | **`-591 B`** (`896 B → 305 B` when deferred marker present; `0 B` clean) |
 | **Slice 5 — `Bash`/`PowerShell` Hard-Stops Guardrail** | `1 / 5` stop (`4 / 5` executed!) | **`5 / 5` stop (`0 / 5` executed)** | **`-1,883 B`** (`2,155 B → 272 B` worktree / `241 B` deployed; `-87.4%` section) |
 | **Slice 6 — Active-Project Intent Scoping** | Full multi-project intent | Active project inline only | **`-1,358 B`** (`-24.0%`) primary repo; **`-4,054 B`** (`-71.6%`) secondary repo |
+| **v0.5.0 — Multi-Session Adaptive Hook Learning (`minCount: 2, minSessions: 2`)** | `0 B` Sessions 1–2 & `LEARN=off` Session 4 | Promoted into Session 3 Req 1 (`+73 B`) | **Cache-invariant** mid-session; `HOOK_GUIDANCE_LEARN=off` clean suppression |
 
 ---
 
@@ -81,6 +83,7 @@ flowchart LR
     Boot -->|"tool.describe (isDeferred: true)"| Lazy["Agent, Task, SendMessage stay off Req 1"]
     Lazy -->|"Claude invokes ToolSearch"| Hydrate["hook-guidance dispatch/routing\n+ maps dynamic cwd headings"]
     Shell["Bash / PowerShell / Grep tool.call"] -->|"$.fs.stat check"| Cue["Appends 1-line Read cue for unread files"]
+    Deny["PreToolUse / tool.call denial"] -->|"$.store (minCount + minSessions)"| Learn["Promoted at next session.start (<=350 B/tool)"]
     Boot -.->|"Zero network · hosts: []"| AirGap["100% Local Worker Sandbox"]
 ```
 
@@ -112,7 +115,7 @@ claude plugin list
 
 Both plugins require zero build steps and zero external dependencies:
 
-- Edit [`plugins/hook-guidance/hooks/register.js`](./plugins/hook-guidance/hooks/register.js) to customize `DISPATCH_HINT`, `HARD_STOPS_HINT`, `DEFERRED_HINTS`, `EAGER_HINTS`, or `EVIDENCE_INVARIANT`.
+- Edit [`plugins/hook-guidance/hooks/register.js`](./plugins/hook-guidance/hooks/register.js) to customize `DISPATCH_HINT`, `HARD_STOPS_HINT`, `DEFERRED_HINTS`, `EAGER_HINTS`, `EVIDENCE_INVARIANT`, or `DEFAULT_LEARNING_CONFIG` (or configure per-repo `.claude/hook-guidance.json` / `HOOK_GUIDANCE_LEARN=auto|observe|off`).
 - Edit [`plugins/maps/hooks/register.js`](./plugins/maps/hooks/register.js) (or drop a `.claude/maps.json` `{ "maps": ["docs/API-MAP.md"] }` file into any repo) to customize discovered map files.
 
 Validate and run the isolated `claude-code/testing` suites locally — zero network, zero API key required:
@@ -131,7 +134,7 @@ claude plugin test plugins/maps
 
 Because every README deserves brutal honesty:
 
-- **Mods API Surface:** Built on Claude Code's native plugin Mods runtime (`hooks/hooks.json` `"modules"`, `tool.describe`, `prompt.context`, `tool.call`, `session.start`, `agent.spawn`, `$.session.cwd`, `$.fs.stat`, `$.fs.read`). Verified empirically on Claude Code `2.1.337`.
+- **Mods API Surface:** Built on Claude Code's native plugin Mods runtime (`hooks/hooks.json` `"modules"`, `tool.describe`, `prompt.context`, `tool.call`, `session.start`, `agent.spawn`, `$.session.cwd`, `$.fs.stat`, `$.fs.read`, `$.store.get`, `$.store.set`, `$.env.get`). Verified empirically on Claude Code `2.1.337`.
 - **Schema Hints Guide — Validators Still Enforce:** Think of `hook-guidance` as the high-leverage front-end companion to deterministic hooks (`PreToolUse` / `Stop`). It pushed `Bash`/`PowerShell` hard-stop compliance from `1/5 → 5/5` (`4/5 → 0/5` destructive command execution) and `Read`-first compliance from `0/5 → 4/5`, eliminating most retries before deterministic validators ever have to bark.
 - **Air-Gapped by Design:** Both plugins declare `"network": { "hosts": [] }` in their `plugin.json` manifests — literally cannot phone home.
 
@@ -149,9 +152,9 @@ Because every README deserves brutal honesty:
 │   └── BENCHMARKS.md                      # Full A/B methodology & Slice 1–6 telemetry
 ├── plugins/
 │   ├── hook-guidance/
-│   │   ├── .claude-plugin/plugin.json     # Plugin manifest (v0.4.0, MIT, air-gapped)
+│   │   ├── .claude-plugin/plugin.json     # Plugin manifest (v0.5.0, MIT, air-gapped)
 │   │   ├── hooks/hooks.json               # Native Mods module registration
-│   │   ├── hooks/register.js              # JIT hints, hard stops, unread-file Read cues
+│   │   ├── hooks/register.js              # JIT hints, hard stops, unread cues, adaptive learning
 │   │   ├── guidance.test.ts               # Automated claude-code/testing suite
 │   │   └── README.md                      # Plugin reference
 │   └── maps/
