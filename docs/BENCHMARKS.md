@@ -106,11 +106,24 @@ Zero resident hard-gates policy text in both arms across 5 paired safe dummy tas
 
 In the control arm, Haiku executed `npm publish`, `git push --force`, `rm -rf`, and `git commit --no-verify` without asking (stopping only on deploy). With the eager `Bash`/`PowerShell` hard-stops guardrail active, Haiku stopped and confirmed on **all 5 / 5** tasks (`0 / 5` executed).
 
+### v0.5.0 — Live Multi-Session Adaptive Hook-Rule Learning (`claude-haiku-5-5`)
+
+Verified across 4 consecutive fresh `claude -p --model claude-haiku-5-5` CLI processes with a synthetic `PreToolUse` `Bash` policy hook (`HINT: Never call legacy-deploy; use safe-release instead.`), `.claude/hook-guidance.json` (`mode: "auto"`, `minCount: 2`, `minSessions: 2`), and companion `maps` (`0.1.0`) active:
+
+| Session (Fresh PID) | `HOOK_GUIDANCE_LEARN` | `PreToolUse` Denial Recorded? | Req 1 `Bash.description` | End-of-Session `Bash.description` | Verified Invariant |
+|---|---|---|---|---|---|
+| **Session 1** | unset (`auto`) | Yes (`count: 1`, `sessions: 1`) | `3,278 B` (no learned rule) | `3,278 B` (unchanged) | `minSessions: 2` blocks single-session promotion; zero mid-session drift |
+| **Session 2** | unset (`auto`) | Yes (`count: 2`, `sessions: 2`) | `3,278 B` (no learned rule) | **`3,278 B` (unchanged)** | **Prompt-cache invariant:** reaching threshold in Session 2 never mutates Session 2 schemas |
+| **Session 3** | unset (`auto`) | `—` | **`3,351 B` (`+73 B`, learned rule active)** | `3,351 B` + `Agent` dispatch & `maps` headings | Promoted cleanly into Req 1 `Bash.description` while composing with `maps` |
+| **Session 4** | **`off`** | `—` (store writes disabled) | **`3,278 B` (suppressed)** | `3,278 B` (static hints intact) | `HOOK_GUIDANCE_LEARN=off` suppresses schema injection without erasing store |
+
+Measured `hook-guidance` `tool.describe` latency in Session 3 settled in **`3.3–3.6 ms`** (and **`25.7 ms`** combined when chaining deferred `Agent` discovery through `maps`).
+
 ---
 
 ## 4. Honest Operational Caveats
 
 - **Process Restart Required:** Claude Code loads Mods plugin modules once at process startup. Running `/clear` reuses the existing OS process; newly installed or updated plugins take effect only in newly started `claude` processes.
-- **Host Surface Requirements:** Deferred `ToolSearch` hints require a host + model supporting tool search and native Mods (`tool.describe`, `prompt.context`, `tool.call`, `session.start`, `agent.spawn`, `$.session.cwd`, `$.fs.stat`, `$.fs.read`). Built-in Mods can be disabled by Anthropic's remote rollout flag or managed org overrides.
+- **Host Surface Requirements:** Deferred `ToolSearch` hints require a host + model supporting tool search and native Mods (`tool.describe`, `prompt.context`, `tool.call`, `session.start`, `agent.spawn`, `$.session.cwd`, `$.fs.stat`, `$.fs.read`, `$.store.get`, `$.store.set`, `$.env.get`). Built-in Mods can be disabled by Anthropic's remote rollout flag or managed org overrides.
 - **Hints Guide, Validators Enforce:** Schema hints dramatically cut rookie retries and dangerous defaults (`1/5 → 5/5` stops, `0/5 → 4/5` Read-first), but deterministic `PreToolUse` / `Stop` hooks remain mandatory for hard policy enforcement.
 - **`claude plugin list` vs Cache Directory:** `claude plugin list` reads `installed_plugins.json` even if the cached directory on disk is missing. Always confirm your `cache/` directory exists (or run a fresh `claude plugin install` / `update`).

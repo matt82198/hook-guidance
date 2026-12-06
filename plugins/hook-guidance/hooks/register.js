@@ -1,4 +1,5 @@
-// Just-In-Time (JIT) tool-schema guidance, targeted unread-file Read cues, and per-conversation evidence invariant.
+// Just-In-Time (JIT) tool-schema guidance, targeted unread-file Read cues, per-conversation evidence invariant,
+// and bounded cross-session adaptive hook-rule learning (v0.5.0).
 // Rules travel with the tool definitions themselves — zero resident CLAUDE.md bloat when idle.
 
 export const CAPABILITIES = Object.freeze([
@@ -7,6 +8,7 @@ export const CAPABILITIES = Object.freeze([
   "unread-read-cue",
   "grants-hard-stops",
   "worker-routing",
+  "adaptive-learning",
 ]);
 
 export const DISPATCH_HINT = [
@@ -43,6 +45,38 @@ export const EVIDENCE_INVARIANT = {
   text: "Before reporting a state, check fresh main-thread evidence for that exact subject.",
 };
 
+export const DEFAULT_LEARNING_CONFIG = Object.freeze({
+  mode: "auto",
+  minCount: 3,
+  minSessions: 2,
+  maxRulesPerTool: 3,
+  maxBytesPerTool: 350,
+  ttlDays: 14,
+});
+
+export const LEARNABLE_TOOLS = Object.freeze([
+  "Agent",
+  "Task",
+  "SendMessage",
+  "Edit",
+  "Write",
+  "Read",
+  "Bash",
+  "PowerShell",
+  "Grep",
+  "Glob",
+]);
+
+const DEFERRED_TOOL_SET = new Set(["Agent", "Task", "SendMessage"]);
+const CUE_TOOLS = new Set(["Read", "Bash", "PowerShell", "Grep"]);
+const LEARN_STORE_KEY = "learned-hook-rules";
+const LEARN_CONFIG_REL = ".claude/hook-guidance.json";
+const LEARNED_PREFIX = "Learned hook rules: ";
+const MAX_RULE_CHARS = 160;
+const MAX_STORE_ENTRIES = 64;
+const MAX_SESSIONS_PER_ENTRY = 8;
+const MS_PER_DAY = 86_400_000;
+
 const TOKEN_RE = /&&|\|\||[;|\n]|'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s;&|'"]+)/g;
 const SHELL_SKIP = new Set([
   "if",
@@ -64,8 +98,321 @@ const SHELL_SKIP = new Set([
 ]);
 const MAX_STAT_CHECKS = 8;
 const MAX_CUE_PATHS = 3;
+const UTF8_ENCODER = typeof TextEncoder === "function" ? new TextEncoder() : null;
 const isWinPath = (p) => /^[A-Za-z]:[\\/]/.test(p) || /^\/[A-Za-z](?:\/|$)/.test(p);
 const canonKey = (p, win) => (!p ? "" : win || /^[A-Za-z]:\//.test(p) ? p.toLowerCase() : p);
+
+function utf8ByteLength(str) {
+  if (UTF8_ENCODER) return UTF8_ENCODER.encode(str).length;
+  return unescape(encodeURIComponent(str)).length;
+}
+
+function createSessionToken() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // fallback below
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizeMode(raw) {
+  if (typeof raw !== "string") return undefined;
+  const v = raw.trim().toLowerCase();
+  return v === "auto" || v === "observe" || v === "off" ? v : undefined;
+}
+
+function toBoundInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+}
+
+/** Normalize adaptive-learning configuration from `.claude/hook-guidance.json` and `HOOK_GUIDANCE_LEARN`. */
+export function normalizeLearningConfig(rawConfig, envMode) {
+  const block =
+    rawConfig && typeof rawConfig === "object" && rawConfig.learning && typeof rawConfig.learning === "object"
+      ? rawConfig.learning
+      : rawConfig && typeof rawConfig === "object"
+        ? rawConfig
+        : {};
+  const envOverride = normalizeMode(envMode);
+  const fileMode = normalizeMode(block.mode);
+  return {
+    mode: envOverride ?? fileMode ?? DEFAULT_LEARNING_CONFIG.mode,
+    minCount: toBoundInt(block.minCount, DEFAULT_LEARNING_CONFIG.minCount, 1, 100),
+    minSessions: toBoundInt(block.minSessions, DEFAULT_LEARNING_CONFIG.minSessions, 1, MAX_SESSIONS_PER_ENTRY),
+    maxRulesPerTool: toBoundInt(block.maxRulesPerTool, DEFAULT_LEARNING_CONFIG.maxRulesPerTool, 0, 10),
+    maxBytesPerTool: toBoundInt(block.maxBytesPerTool, DEFAULT_LEARNING_CONFIG.maxBytesPerTool, 0, 2000),
+    ttlDays: toBoundInt(block.ttlDays, DEFAULT_LEARNING_CONFIG.ttlDays, 1, 365),
+  };
+}
+
+function truncateRule(text, maxChars = MAX_RULE_CHARS) {
+  if (text.length <= maxChars) return text;
+  const hard = text.slice(0, maxChars - 3);
+  const lastSpace = hard.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.6) ? hard.slice(0, lastSpace) : hard;
+  return `${cut.trimEnd()}...`;
+}
+
+function sanitizeRuleText(raw) {
+  let s = String(raw ?? "");
+  s = s.replace(/^\s*(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):\s*/i, "");
+  s = s.replace(/^\s*\[[^\]]+\]:\s*/g, "");
+  // Redact secret tokens before path stripping so embedded URLs/tokens are sanitized cleanly
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]{10,}=*/gi, "Bearer [REDACTED]");
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?\b/g, "[REDACTED]");
+  s = s.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g,
+    "[REDACTED]",
+  );
+  s = s.replace(/\b((?:api[_-]?key|token|secret|password|passwd|auth)\s*[:=]\s*)(?:'[^']+'|"[^"]+"|[^\s,;]{8,})/gi, "$1[REDACTED]");
+  // Strip UUIDs and long hex / commit SHAs
+  s = s.replace(/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g, "<id>");
+  s = s.replace(/\b0x[0-9a-fA-F]{6,}\b/g, "<sha>");
+  s = s.replace(/\b(?:(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,}|[0-9a-fA-F]{12,})\b/g, "<sha>");
+  // Strip Windows UNC, drive, MSYS, tilde, and POSIX absolute paths
+  s = s.replace(/\\\\[A-Za-z0-9._-]+(?:\\[^\s"'`<>|;,()[\]]+)+/g, "<path>");
+  s = s.replace(/\b[A-Za-z]:[\\/][^\s"'`<>|;,()[\]]*/g, "<path>");
+  s = s.replace(/~\/[^\s"'`<>|;,()[\]]*/g, "<path>");
+  s = s.replace(/(^|[\s"'(=:])\/[A-Za-z]\/[^\s"'`<>|;,()[\]]*/g, "$1<path>");
+  s = s.replace(
+    /(^|[\s"'(=:])\/(?:Users|home|var|tmp|etc|usr|opt|mnt|Volumes|private|root|srv|app|work|repo)\b[^\s"'`<>|;,()[\]]*/g,
+    "$1<path>",
+  );
+  s = s.replace(/(^|[\s"'(=:])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g, "$1<path>");
+  s = s.replace(/\s+/g, " ").trim();
+  if (s.length < 8 || /^(?:<path>|<sha>|<id>|\[REDACTED\]|[\s.,:;!?-]+)+$/.test(s)) return "";
+  return truncateRule(s, MAX_RULE_CHARS);
+}
+
+/** Extract a concise, sanitized policy rule from a tool denial (`HINT:` line first), or `""` for normal errors. */
+export function extractDenialRule(input) {
+  let rawText = "";
+  let isExplicitDeny = false;
+
+  if (typeof input === "string") {
+    rawText = input;
+  } else if (input && typeof input === "object") {
+    if (input.deny !== undefined) {
+      isExplicitDeny = true;
+      if (typeof input.deny === "string") rawText = input.deny;
+      else if (typeof input.deny?.reason === "string") rawText = input.deny.reason;
+      else if (typeof input.deny?.message === "string") rawText = input.deny.message;
+      else if (typeof input.text === "string") rawText = input.text;
+      else if (typeof input.result === "string") rawText = input.result;
+    } else if (input.isError === true) {
+      rawText = typeof input.text === "string" && input.text.trim() ? input.text : typeof input.result === "string" ? input.result : "";
+    }
+  }
+
+  rawText = String(rawText ?? "").trim();
+  if (!rawText) return "";
+
+  const hintMatch = rawText.match(/(?:^|\r?\n)\s*HINT\s*:\s*(.+)/i);
+  const hasHint = Boolean(hintMatch && hintMatch[1].trim());
+  const hasHookPrefix = /\b(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\b/i.test(rawText);
+  const hasPolicyMarker =
+    isExplicitDeny ||
+    hasHint ||
+    hasHookPrefix ||
+    /\b(?:hook\s+(?:error|blocked|denied|rejected)|policy\b|permissionDecision\s*[:=]\s*deny|forbidden|disallowed|prohibited)\b/i.test(
+      rawText,
+    );
+
+  if (typeof input !== "string" && !hasPolicyMarker) return "";
+
+  const isNonPolicyError =
+    /\b(?:file does not exist|enoent|no such file or directory|eisdir|enotdir|string to replace not found|old_string not found|not found in file|command not found|not recognized as an internal|exit code \d+)\b/i.test(
+      rawText,
+    );
+  if (isNonPolicyError && !hasHint && !isExplicitDeny && !hasHookPrefix) return "";
+
+  let candidate = "";
+  if (hasHint) {
+    candidate = hintMatch[1].trim();
+  } else {
+    const cleanedLines = rawText
+      .split(/\r?\n/)
+      .map((line) =>
+        line
+          .replace(/^\s*(?:Error:\s*)?(?:PreToolUse|PostToolUse)(?::[A-Za-z0-9_.*-]+)?\s+hook\s+(?:error|blocked|denied):\s*/i, "")
+          .replace(/^\s*\[[^\]]+\]:\s*/, "")
+          .trim(),
+      )
+      .filter(Boolean);
+    const firstLine = cleanedLines[0] ?? "";
+    const sentenceMatch = firstLine.match(/^(.+?[.!?])(?:\s+|$)/);
+    candidate = sentenceMatch ? sentenceMatch[1] : firstLine;
+  }
+
+  return sanitizeRuleText(candidate);
+}
+
+function normalizeRuleKey(tool, rule) {
+  const normTool = typeof tool === "string" ? tool.trim() : "";
+  const normRule = String(rule ?? "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/[.!?:;,\s]+$/, "")
+    .trim();
+  return normTool && normRule ? `${normTool}::${normRule}` : "";
+}
+
+/** Remove expired entries, cap sessions per entry (`8`), and keep at most `64` entries in store. */
+export function pruneAndBoundStore(rawStore, config, nowMs = Date.now()) {
+  const cfg = normalizeLearningConfig(config);
+  const cutoff = nowMs - cfg.ttlDays * MS_PER_DAY;
+  const srcEntries = Array.isArray(rawStore?.entries) ? rawStore.entries : [];
+  const deduped = new Map();
+
+  for (const item of srcEntries) {
+    if (!item || typeof item !== "object") continue;
+    const tool = typeof item.tool === "string" ? item.tool.trim() : "";
+    const rule = sanitizeRuleText(item.rule);
+    const key = normalizeRuleKey(tool, rule);
+    if (!key) continue;
+    const lastSeen = Number.isFinite(Number(item.lastSeen)) ? Number(item.lastSeen) : nowMs;
+    if (lastSeen < cutoff) continue;
+    const firstSeen = Number.isFinite(Number(item.firstSeen)) ? Number(item.firstSeen) : lastSeen;
+    const count = toBoundInt(item.count, 1, 1, 1_000_000);
+    const sessions = [];
+    if (Array.isArray(item.sessions)) {
+      for (const s of item.sessions) {
+        if (typeof s === "string" && s && !sessions.includes(s)) sessions.push(s);
+      }
+    }
+    const boundedSessions = sessions.slice(-MAX_SESSIONS_PER_ENTRY);
+    const existing = deduped.get(key);
+    if (!existing) {
+      deduped.set(key, {
+        key,
+        tool,
+        rule,
+        count,
+        sessions: boundedSessions,
+        firstSeen,
+        lastSeen,
+      });
+    } else {
+      const mergedSessions = [...existing.sessions];
+      for (const s of boundedSessions) {
+        if (!mergedSessions.includes(s)) mergedSessions.push(s);
+      }
+      existing.count += count;
+      existing.sessions = mergedSessions.slice(-MAX_SESSIONS_PER_ENTRY);
+      existing.firstSeen = Math.min(existing.firstSeen, firstSeen);
+      if (lastSeen >= existing.lastSeen) {
+        existing.lastSeen = lastSeen;
+        existing.rule = rule;
+      }
+    }
+  }
+
+  const entries = [...deduped.values()];
+  if (entries.length > MAX_STORE_ENTRIES) {
+    entries.sort((a, b) => {
+      const aProm = a.count >= cfg.minCount && a.sessions.length >= cfg.minSessions ? 1 : 0;
+      const bProm = b.count >= cfg.minCount && b.sessions.length >= cfg.minSessions ? 1 : 0;
+      if (aProm !== bProm) return bProm - aProm;
+      if (a.lastSeen !== b.lastSeen) return b.lastSeen - a.lastSeen;
+      return b.count - a.count;
+    });
+    entries.length = MAX_STORE_ENTRIES;
+  }
+
+  return { version: 1, entries };
+}
+
+/** Record a single sanitized denial observation into the bounded store. */
+export function recordDenialInStore(rawStore, obs, config) {
+  const nowMs = Number.isFinite(Number(obs?.nowMs)) ? Number(obs.nowMs) : Date.now();
+  const cfg = normalizeLearningConfig(config);
+  const store = pruneAndBoundStore(rawStore, cfg, nowMs);
+  const tool = typeof obs?.tool === "string" ? obs.tool.trim() : "";
+  const rule = sanitizeRuleText(obs?.rule);
+  const key = normalizeRuleKey(tool, rule);
+  if (!key) return store;
+
+  const sid = typeof obs?.sessionId === "string" ? obs.sessionId.trim() : "";
+  const existing = store.entries.find((e) => e.key === key);
+  if (existing) {
+    existing.count += 1;
+    existing.lastSeen = nowMs;
+    existing.rule = rule;
+    if (sid && !existing.sessions.includes(sid)) {
+      existing.sessions.push(sid);
+      if (existing.sessions.length > MAX_SESSIONS_PER_ENTRY) {
+        existing.sessions = existing.sessions.slice(-MAX_SESSIONS_PER_ENTRY);
+      }
+    }
+    return store;
+  }
+
+  store.entries.push({
+    key,
+    tool,
+    rule,
+    count: 1,
+    sessions: sid ? [sid] : [],
+    firstSeen: nowMs,
+    lastSeen: nowMs,
+  });
+  return pruneAndBoundStore(store, cfg, nowMs);
+}
+
+/** Format promoted rules for a single tool under the strict UTF-8 byte budget. */
+export function formatLearnedRulesHint(rules, maxBytes = DEFAULT_LEARNING_CONFIG.maxBytesPerTool) {
+  if (!Array.isArray(rules) || rules.length === 0 || maxBytes <= utf8ByteLength(LEARNED_PREFIX)) return "";
+  const chosen = [];
+  for (const raw of rules) {
+    const rule = typeof raw === "string" ? raw.trim() : "";
+    if (!rule) continue;
+    const candidate = `${LEARNED_PREFIX}${[...chosen, rule].join(" | ")}`;
+    if (utf8ByteLength(candidate) <= maxBytes) chosen.push(rule);
+  }
+  return chosen.length ? `${LEARNED_PREFIX}${chosen.join(" | ")}` : "";
+}
+
+/** Select promoted rules per tool that meet `minCount`, `minSessions`, TTL, and per-tool caps. */
+export function selectPromotedRules(rawStore, config, nowMs = Date.now()) {
+  const cfg = normalizeLearningConfig(config);
+  if (cfg.maxRulesPerTool <= 0 || cfg.maxBytesPerTool <= utf8ByteLength(LEARNED_PREFIX)) return {};
+  const store = pruneAndBoundStore(rawStore, cfg, nowMs);
+  const byTool = new Map();
+
+  for (const entry of store.entries) {
+    if (entry.count < cfg.minCount || entry.sessions.length < cfg.minSessions) continue;
+    let bucket = byTool.get(entry.tool);
+    if (!bucket) {
+      bucket = [];
+      byTool.set(entry.tool, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const out = {};
+  for (const [tool, bucket] of byTool.entries()) {
+    bucket.sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      if (b.sessions.length !== a.sessions.length) return b.sessions.length - a.sessions.length;
+      if (b.lastSeen !== a.lastSeen) return b.lastSeen - a.lastSeen;
+      return a.rule.localeCompare(b.rule);
+    });
+    const chosen = [];
+    for (const entry of bucket) {
+      if (chosen.length >= cfg.maxRulesPerTool) break;
+      const candidate = `${LEARNED_PREFIX}${[...chosen, entry.rule].join(" | ")}`;
+      if (utf8ByteLength(candidate) <= cfg.maxBytesPerTool) {
+        chosen.push(entry.rule);
+      }
+    }
+    if (chosen.length) out[tool] = chosen;
+  }
+  return out;
+}
 
 function resolvePath(raw, cwd, win) {
   if (typeof raw !== "string") return "";
@@ -153,9 +500,122 @@ function extractGrepCandidates(args, resultText, baseCwd, win) {
   return out;
 }
 
+async function safeCwd($) {
+  try {
+    return (await $.session.cwd()) || "";
+  } catch {
+    return "";
+  }
+}
+
+async function safeStat($, target) {
+  try {
+    return await $.fs.stat(target);
+  } catch {
+    return undefined;
+  }
+}
+
+async function safeRead($, target) {
+  try {
+    const content = await $.fs.read(target);
+    return typeof content === "string" ? content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function safeEnvLearnMode($) {
+  try {
+    return await $.env.get("HOOK_GUIDANCE_LEARN");
+  } catch {
+    return undefined;
+  }
+}
+
+async function safeStoreGet($, key) {
+  try {
+    return await $.store.get(key);
+  } catch {
+    return undefined;
+  }
+}
+
+async function safeStoreSet($, key, value) {
+  try {
+    await $.store.set(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadLearningSnapshot($) {
+  const envMode = await safeEnvLearnMode($);
+  const cwd = await safeCwd($);
+  let parsedFile;
+  if (cwd) {
+    const cfgPath = resolvePath(LEARN_CONFIG_REL, cwd, isWinPath(cwd));
+    if (cfgPath) {
+      const stat = await safeStat($, cfgPath);
+      if (stat?.kind === "file") {
+        const raw = await safeRead($, cfgPath);
+        if (typeof raw === "string" && raw.trim()) {
+          try {
+            parsedFile = JSON.parse(raw);
+          } catch {
+            parsedFile = undefined;
+          }
+        }
+      }
+    }
+  }
+  const config = normalizeLearningConfig(parsedFile, envMode);
+  let promotedByTool = {};
+  if (config.mode === "auto") {
+    const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
+    promotedByTool = selectPromotedRules(rawStore, config, Date.now());
+  }
+  return Object.freeze({ mode: config.mode, config, promotedByTool });
+}
+
+async function persistDenial($, tool, rule, sessionId, config) {
+  const rawStore = await safeStoreGet($, LEARN_STORE_KEY);
+  const nextStore = recordDenialInStore(rawStore, { tool, rule, sessionId, nowMs: Date.now() }, config);
+  await safeStoreSet($, LEARN_STORE_KEY, nextStore);
+}
+
+function ensureSnapshot($, state, force = false) {
+  if (!force && state.activeSnapshot) return Promise.resolve(state.activeSnapshot);
+  if (!force && state.snapshotPromise) return state.snapshotPromise;
+  const pending = loadLearningSnapshot($).then(
+    (snap) => {
+      state.activeSnapshot = snap;
+      if (state.snapshotPromise === pending) state.snapshotPromise = null;
+      return snap;
+    },
+    () => {
+      const fallback = Object.freeze({
+        mode: DEFAULT_LEARNING_CONFIG.mode,
+        config: DEFAULT_LEARNING_CONFIG,
+        promotedByTool: {},
+      });
+      state.activeSnapshot = fallback;
+      if (state.snapshotPromise === pending) state.snapshotPromise = null;
+      return fallback;
+    },
+  );
+  state.snapshotPromise = pending;
+  return pending;
+}
+
 /** Register native Claude Code Mods handlers (`tool.describe`, `prompt.context`, `session.start`, `agent.spawn`, `tool.call`). */
 export function register(on) {
   const scopes = new Map();
+  let sessionToken = createSessionToken();
+  const learnState = { activeSnapshot: null, snapshotPromise: null };
+  let storeChain = Promise.resolve();
+
   const scopeFor = (agentId) => {
     const key = typeof agentId === "string" && agentId ? "agent:" + agentId : "main";
     let entry = scopes.get(key);
@@ -166,20 +626,31 @@ export function register(on) {
     return entry;
   };
 
-  const registerDescribe = (table, defer) => {
-    for (const [tool, hint] of Object.entries(table)) {
-      on("tool.describe", { tool }, async ($, event, next) => {
-        const base = await next(event);
-        if (event?.provider?.plugin !== "engine" || event?.provider?.tier !== "core") return base;
-        if (typeof base?.description !== "string") return base;
-        const description = base.description.includes(hint) ? base.description : `${base.description}\n\n${hint}`;
-        return defer ? { ...base, description, isDeferred: true } : { ...base, description };
-      });
-    }
-  };
+  for (const tool of LEARNABLE_TOOLS) {
+    const defer = DEFERRED_TOOL_SET.has(tool);
+    const staticHint = DEFERRED_HINTS[tool] ?? EAGER_HINTS[tool] ?? "";
+    on("tool.describe", { tool }, async ($, event, next) => {
+      const base = await next(event);
+      if (event?.provider?.plugin !== "engine" || event?.provider?.tier !== "core") return base;
+      if (typeof base?.description !== "string") return base;
 
-  registerDescribe(DEFERRED_HINTS, true);
-  registerDescribe(EAGER_HINTS, false);
+      let description = base.description;
+      if (staticHint && !description.includes(staticHint)) {
+        description = `${description}\n\n${staticHint}`;
+      }
+
+      const snap = await ensureSnapshot($, learnState);
+      if (snap.mode === "auto" && !description.includes(LEARNED_PREFIX)) {
+        const learnedHint = formatLearnedRulesHint(snap.promotedByTool[tool], snap.config.maxBytesPerTool);
+        if (learnedHint) {
+          description = `${description}\n\n${learnedHint}`;
+        }
+      }
+
+      if (defer) return { ...base, description, isDeferred: true };
+      return description === base.description ? base : { ...base, description };
+    });
+  }
 
   on("prompt.context", async ($, event, next) => {
     const base = await next(event);
@@ -196,6 +667,13 @@ export function register(on) {
 
   on("session.start", async ($, event, next) => {
     scopes.clear();
+    sessionToken =
+      (typeof event?.sessionId === "string" && event.sessionId) ||
+      (typeof event?.session_id === "string" && event.session_id) ||
+      createSessionToken();
+    learnState.activeSnapshot = null;
+    learnState.snapshotPromise = null;
+    await ensureSnapshot($, learnState, true);
     return next(event);
   });
 
@@ -205,11 +683,30 @@ export function register(on) {
     return started;
   });
 
-  on("tool.call", { tool: ["Read", "Bash", "PowerShell", "Grep"] }, async ($, event, next) => {
+  on("tool.call", { tool: [...LEARNABLE_TOOLS] }, async ($, event, next) => {
     const answered = await next(event);
-    if (!answered || answered.deny !== undefined || answered.isError) return answered;
+    if (!answered) return answered;
+
+    if (answered.deny !== undefined || answered.isError) {
+      const rule = extractDenialRule(answered);
+      if (rule) {
+        const snap = await ensureSnapshot($, learnState);
+        if (snap.mode !== "off") {
+          const sid =
+            (typeof event?.sessionId === "string" && event.sessionId) ||
+            (typeof event?.session_id === "string" && event.session_id) ||
+            sessionToken;
+          storeChain = storeChain.then(() => persistDenial($, event?.tool, rule, sid, snap.config)).catch(() => {});
+          await storeChain;
+        }
+      }
+      return answered;
+    }
+
+    if (!CUE_TOOLS.has(event?.tool)) return answered;
+
     try {
-      const cwd = (await $.session.cwd().catch(() => "")) || "";
+      const cwd = await safeCwd($);
       const win = isWinPath(cwd) || isWinPath(String(event?.args?.file_path ?? event?.args?.path ?? ""));
       const scope = scopeFor(event?.agentId);
       if (event?.tool === "Read") {
@@ -226,7 +723,7 @@ export function register(on) {
       for (const candidate of candidates) {
         const key = canonKey(candidate, win);
         if (!key || scope.reads.has(key) || scope.cued.has(key)) continue;
-        const stat = await $.fs.stat(candidate).catch(() => undefined);
+        const stat = await safeStat($, candidate);
         if (stat?.kind === "file") {
           scope.cued.add(key);
           unread.push(candidate);

@@ -2,13 +2,35 @@ import { expect, test } from "claude-code/testing";
 import * as hookGuidance from "./hooks/register.js";
 
 const {
+  CAPABILITIES,
+  DEFAULT_LEARNING_CONFIG,
   DEFERRED_HINTS,
   EAGER_HINTS,
   EVIDENCE_INVARIANT,
+  extractDenialRule,
+  formatLearnedRulesHint,
+  normalizeLearningConfig,
+  pruneAndBoundStore,
+  recordDenialInStore,
   register,
+  selectPromotedRules,
 } = hookGuidance as typeof import("./hooks/register.js") & {
   CAPABILITIES?: readonly string[];
+  DEFAULT_LEARNING_CONFIG?: {
+    mode: string;
+    minCount: number;
+    minSessions: number;
+    maxRulesPerTool: number;
+    maxBytesPerTool: number;
+    ttlDays: number;
+  };
   HARD_STOPS_HINT?: string;
+  extractDenialRule?: (input: any) => string;
+  formatLearnedRulesHint?: (rules: string[], maxBytes?: number) => string;
+  normalizeLearningConfig?: (raw: any, envMode?: any) => any;
+  pruneAndBoundStore?: (rawStore: any, cfg: any, nowMs?: number) => any;
+  recordDenialInStore?: (rawStore: any, obs: any, cfg: any) => any;
+  selectPromotedRules?: (rawStore: any, cfg: any, nowMs?: number) => Record<string, string[]>;
 };
 
 const core = { plugin: "engine", tier: "core" } as const;
@@ -19,8 +41,8 @@ const normMockPath = (p: string) =>
     .replace(/\\/g, "/")
     .replace(/^[A-Za-z]:(?=\/(?:work|repo)(?:\/|$))/, "");
 
-test("CAPABILITIES exports frozen 0.4.0 capability tokens", () => {
-  const caps = (hookGuidance as { CAPABILITIES?: readonly string[] }).CAPABILITIES;
+test("CAPABILITIES exports frozen 0.5.0 capability tokens", () => {
+  const caps = CAPABILITIES;
   expect(Array.isArray(caps)).toBe(true);
   expect(Object.isFrozen(caps)).toBe(true);
   expect(caps).toEqual([
@@ -29,7 +51,16 @@ test("CAPABILITIES exports frozen 0.4.0 capability tokens", () => {
     "unread-read-cue",
     "grants-hard-stops",
     "worker-routing",
+    "adaptive-learning",
   ]);
+  expect(DEFAULT_LEARNING_CONFIG).toEqual({
+    mode: "auto",
+    minCount: 3,
+    minSessions: 2,
+    maxRulesPerTool: 3,
+    maxBytesPerTool: 350,
+    ttlDays: 14,
+  });
 });
 
 test("deferred dispatch built-ins carry hints and request deferred ToolSearch placement", async ($, on) => {
@@ -367,6 +398,298 @@ test("malformed or partial events fail safe without throwing", async () => {
     },
   };
   expect(await callHook!(brokenDollar, { tool: "Bash", args: { command: "cat /tmp/a.py" } }, async () => okBase)).toEqual(okBase);
+});
+
+test("extractDenialRule prefers HINT, sanitizes paths/hex/UUIDs/secrets, caps at 160 chars, and ignores non-policy errors", () => {
+  expect(typeof extractDenialRule).toBe("function");
+
+  const winHookPath = ["C:", "Sandbox", "alice", "hooks", "guard.mjs"].join("\\");
+  const winRepoPath = ["D:", "Users", "alice", "repo"].join("\\");
+  const fakeSk = ["sk", "ant", "api03", "abcdefghijklmnopqrstuvwxyz"].join("-");
+  const fakeGh = ["ghp", "1234567890abcdefghijklmnopqrstuv"].join("_");
+  const fakeJwt = ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjMifQ", "sig1234567890"].join(".");
+
+  const withHint = {
+    isError: true,
+    result:
+      `Error: PreToolUse:Bash hook error: [node "${winHookPath}"]: Policy blocked.\n` +
+      `HINT: Never run npm test in ${winRepoPath} or /Users/bob/app; use pnpm test instead.`,
+  };
+  const extractedHint = extractDenialRule!(withHint);
+  expect(extractedHint).toContain("Never run npm test");
+  expect(extractedHint).toContain("use pnpm test instead.");
+  expect(extractedHint).not.toMatch(/[A-Za-z]:\\/);
+  expect(extractedHint).not.toContain("/Users/bob");
+
+  const withoutHint = {
+    isError: true,
+    result:
+      "PreToolUse:Bash hook error: [bash /tmp/check.sh]: Denied commit 6cc917d9209fb9b1be97d2aa01d96642592659b9 " +
+      `for session 51a79147-80e9-4402-95ea-ac8cae3b0434 with token ${fakeSk} ` +
+      `and ${fakeGh}; run lint first.`,
+  };
+  const sanitized = extractDenialRule!(withoutHint);
+  expect(sanitized).toContain("run lint first.");
+  expect(sanitized).not.toContain("/tmp/check.sh");
+  expect(sanitized).not.toContain("6cc917d9209f");
+  expect(sanitized).not.toContain("51a79147-80e9-4402-95ea-ac8cae3b0434");
+  expect(sanitized).not.toContain("sk-ant-");
+  expect(sanitized).not.toContain("ghp_123456");
+
+  const jwtDenied = extractDenialRule!({
+    deny: `Blocked request with Authorization: Bearer ${fakeJwt}`,
+  });
+  expect(jwtDenied).toContain("Blocked request");
+  expect(jwtDenied).not.toContain("eyJhbGci");
+
+  const verbose = extractDenialRule!({
+    deny: "Policy blocked: " + "always verify clean working tree before running release commands ".repeat(5),
+  });
+  expect(verbose.length).toBeGreaterThan(0);
+  expect(verbose.length).toBeLessThanOrEqual(160);
+
+  for (const nonPolicy of [
+    { isError: true, result: "File does not exist." },
+    { isError: true, result: "Error: ENOENT: no such file or directory, open '/work/missing.txt'" },
+    { isError: true, result: "Exit code 1\nFAILED tests/unit.test.ts" },
+    { isError: true, result: "String to replace not found in file." },
+    { isError: true, result: "bash: foobar: command not found" },
+    { result: "ok", isError: false },
+  ]) {
+    expect(extractDenialRule!(nonPolicy)).toBe("");
+  }
+});
+
+test("bounded store enforces 64 entries max, 8 sessions per entry, TTL expiry, and 3 rules / 350 byte caps", () => {
+  const cfg = normalizeLearningConfig!({ learning: { minCount: 2, minSessions: 2, maxRulesPerTool: 3, maxBytesPerTool: 350, ttlDays: 14 } });
+  let store: any = { version: 1, entries: [] };
+  const t0 = 1_700_000_000_000;
+
+  for (let i = 0; i < 70; i++) {
+    store = recordDenialInStore!(
+      store,
+      { tool: "Bash", rule: `Rule number ${i} keep commands deterministic.`, sessionId: `s-${i % 3}`, nowMs: t0 + i * 1000 },
+      cfg,
+    );
+  }
+  expect(store.entries.length).toBeLessThanOrEqual(64);
+
+  let multiSess: any = { version: 1, entries: [] };
+  for (let s = 0; s < 12; s++) {
+    multiSess = recordDenialInStore!(
+      multiSess,
+      { tool: "Edit", rule: "Call Read on target before editing.", sessionId: `sess-${s}`, nowMs: t0 + s * 1000 },
+      cfg,
+    );
+  }
+  expect(multiSess.entries.length).toBe(1);
+  expect(multiSess.entries[0].count).toBe(12);
+  expect(multiSess.entries[0].sessions.length).toBe(8);
+
+  const expiredNow = t0 + 15 * 86_400_000;
+  const pruned = pruneAndBoundStore!(multiSess, cfg, expiredNow);
+  expect(pruned.entries.length).toBe(0);
+
+  let capStore: any = { version: 1, entries: [] };
+  const rules = [
+    "Rule one: run unit tests after editing source modules in workspace.",
+    "Rule two: check lint and formatter status before staging git commits.",
+    "Rule three: prefer targeted flags instead of unfiltered shell globs.",
+    "Rule four: never bypass verification gates when building releases.",
+  ];
+  for (let r = 0; r < rules.length; r++) {
+    for (const sid of ["a", "b"]) {
+      capStore = recordDenialInStore!(capStore, { tool: "Bash", rule: rules[r], sessionId: sid, nowMs: t0 + r }, cfg);
+    }
+  }
+  const promoted = selectPromotedRules!(capStore, cfg, t0 + 100);
+  const formatted = formatLearnedRulesHint!(promoted.Bash, cfg.maxBytesPerTool);
+  expect(promoted.Bash.length).toBeLessThanOrEqual(3);
+  expect(new TextEncoder().encode(formatted).length).toBeLessThanOrEqual(350);
+  expect(formatted.startsWith("Learned hook rules: ")).toBe(true);
+});
+
+test("adaptive learning enforces prompt-cache invariance and multi-session promotion across modes auto, observe, and off", async ($, on) => {
+  const storeMem = new Map<string, any>();
+  let learnConfigJson: string | undefined = JSON.stringify({
+    learning: { mode: "auto", minCount: 2, minSessions: 2, maxRulesPerTool: 3, maxBytesPerTool: 350, ttlDays: 14 },
+  });
+  let envMode: string | undefined = undefined;
+  let denyNext = true;
+
+  on("session.start", () => ({ cwd: "/work/app" }));
+  on("session.cwd" as any, () => ({ value: "/work/app" }));
+  on("env.get" as any, (_, e: any) => ({ value: e?.name === "HOOK_GUIDANCE_LEARN" ? envMode : undefined }));
+  on("store.get" as any, (_, e: any) => ({ value: storeMem.get(e?.key) }));
+  on("store.set" as any, (_, e: any) => {
+    storeMem.set(e?.key, e?.value);
+    return { value: undefined };
+  });
+  on("fs.stat" as any, (_, e: any) =>
+    normMockPath(e.path) === "/work/app/.claude/hook-guidance.json" && learnConfigJson !== undefined
+      ? { value: { kind: "file", size: learnConfigJson.length } }
+      : { value: undefined },
+  );
+  on("fs.read" as any, (_, e: any) =>
+    normMockPath(e.path) === "/work/app/.claude/hook-guidance.json" && learnConfigJson !== undefined
+      ? { value: learnConfigJson }
+      : { deny: "ENOENT" },
+  );
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", (_, e: any) =>
+    denyNext
+      ? {
+          isError: true,
+          result: `Error: PreToolUse:${e.tool} hook error: Policy blocked.\nHINT: Use safe-cmd instead of raw ${e.tool}.`,
+        }
+      : { result: "ok", isError: false },
+  );
+
+  // Session 1: 2 denials in the same session -> minSessions not met AND cache must stay invariant
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  const bashS1 = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(bashS1.description).not.toContain("Learned hook rules:");
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "b1", args: { command: "bad1" } });
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "b2", args: { command: "bad2" } });
+  expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).toBe(
+    bashS1.description,
+  );
+
+  // Session 2: denial on Read promotes Read in store, but active Session 2 schemas must NOT change mid-session (even deferred Agent!)
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  const bashS2Before = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(bashS2Before.description).not.toContain("Learned hook rules:");
+  await ($.tool as any).call({ tool: "Bash", tool_use_id: "b3", args: { command: "bad3" } });
+  // Same-session schema remains strictly cached (no mid-session mutation)
+  const bashS2After = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(bashS2After.description).toBe(bashS2Before.description);
+  const agentS2 = await $.tool.describe({ tool: "Agent", description: "Core Agent", provider: core });
+  expect(agentS2.description).not.toContain("Learned hook rules:");
+
+  // Session 3 (auto): Bash learned rule from Sessions 1-2 is now active at session.start!
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  const bashS3 = await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core });
+  expect(bashS3.isDeferred).toBe(false);
+  expect(bashS3.description).toContain("Learned hook rules: Use safe-cmd instead of raw Bash.");
+  // Idempotent on repeat tool.describe
+  const bashS3Dup = await $.tool.describe({ tool: "Bash", description: bashS3.description, provider: core });
+  expect(bashS3Dup.description).toBe(bashS3.description);
+
+  // Also test deferred & eager placement preservation when Agent and Read/Grep/Glob have promoted rules
+  const agentS3Clean = await $.tool.describe({ tool: "Agent", description: "Core Agent", provider: core });
+  expect(agentS3Clean.isDeferred).toBe(true);
+  expect(agentS3Clean.description).not.toContain("Learned hook rules:");
+
+  // Session 4 (observe): records denials on Read across two sessions, injects zero learned rules
+  learnConfigJson = JSON.stringify({ learning: { mode: "observe", minCount: 2, minSessions: 2 } });
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain(
+    "Learned hook rules:",
+  );
+  await ($.tool as any).call({ tool: "Read", tool_use_id: "r1", args: { file_path: "/work/app/a" } });
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  await ($.tool as any).call({ tool: "Read", tool_use_id: "r2", args: { file_path: "/work/app/b" } });
+
+  // Session 5 (auto again): Read learned rule observed during observe mode now surfaces with eager placement!
+  learnConfigJson = JSON.stringify({ learning: { mode: "auto", minCount: 2, minSessions: 2 } });
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  const readS5 = await $.tool.describe({ tool: "Read", description: "Core Read", provider: core });
+  expect(readS5.isDeferred).toBe(false);
+  expect(readS5.description).toContain("Learned hook rules: Use safe-cmd instead of raw Read.");
+  // Glob has no learned rules -> untouched
+  expect(await $.tool.describe({ tool: "Glob", description: "Core Glob", provider: core })).toEqual({
+    description: "Core Glob",
+    isDeferred: false,
+  });
+
+  // Session 6 (off via HOOK_GUIDANCE_LEARN=off overriding config file): suppresses both injection and store writes
+  envMode = "off";
+  const storeSnapBeforeOff = JSON.stringify([...storeMem.entries()]);
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  expect((await $.tool.describe({ tool: "Bash", description: "Core Bash", provider: core })).description).not.toContain(
+    "Learned hook rules:",
+  );
+  expect((await $.tool.describe({ tool: "Read", description: "Core Read", provider: core })).description).toBe(
+    "Core Read",
+  );
+  await ($.tool as any).call({ tool: "Glob", tool_use_id: "g1", args: { pattern: "*.ts" } });
+  expect(JSON.stringify([...storeMem.entries()])).toBe(storeSnapBeforeOff);
+
+  // Also test deferred Agent promotion preserves isDeferred: true
+  envMode = "auto";
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  await ($.tool as any).call({ tool: "Agent", tool_use_id: "a1", args: { prompt: "x" } });
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  await ($.tool as any).call({ tool: "Agent", tool_use_id: "a2", args: { prompt: "y" } });
+  await ($.session as any).start({ source: "startup", cwd: "/work/app" });
+  const agentPromoted = await $.tool.describe({ tool: "Agent", description: "Core Agent", provider: core });
+  expect(agentPromoted.isDeferred).toBe(true);
+  expect(agentPromoted.description).toContain("TASK: <id>");
+  expect(agentPromoted.description).toContain("Learned hook rules: Use safe-cmd instead of raw Agent.");
+});
+
+test("malformed config and throwing store/env/fs APIs degrade safely without breaking lazy cache invariance", async ($, on) => {
+  const storeMem = new Map<string, any>([
+    [
+      "learned-hook-rules",
+      {
+        version: 1,
+        entries: [
+          {
+            tool: "Grep",
+            rule: "Pass explicit path or glob when grepping large repos.",
+            count: 3,
+            sessions: ["s1", "s2"],
+            firstSeen: Date.now() - 1000,
+            lastSeen: Date.now() - 500,
+          },
+          {
+            tool: "Edit",
+            rule: "Read file before editing | never guess line offsets.",
+            count: 3,
+            sessions: ["s1", "s2"],
+            firstSeen: Date.now() - 1000,
+            lastSeen: Date.now() - 500,
+          },
+        ],
+      },
+    ],
+  ]);
+
+  on("session.cwd" as any, () => ({ value: "/work/badcfg" }));
+  on("env.get" as any, () => ({ deny: "env disabled" }));
+  on("fs.stat" as any, (_, e: any) =>
+    normMockPath(e.path) === "/work/badcfg/.claude/hook-guidance.json"
+      ? { value: { kind: "file", size: 10 } }
+      : { value: undefined },
+  );
+  on("fs.read" as any, () => ({ value: "{not valid json" }));
+  on("store.get" as any, (_, e: any) => ({ value: storeMem.get(e?.key) }));
+  on("store.set" as any, () => ({ deny: "store write denied" }));
+  on("tool.describe", (_, event) => ({ description: event.description, isDeferred: false }));
+  on("tool.call", () => ({
+    isError: true,
+    result: "Error: PreToolUse:SendMessage hook error: Policy blocked.\nHINT: Wait for lane handback.",
+  }));
+
+  // Without calling session.start: first tool.call snapshots lazily BEFORE recording, and store.set denial never throws
+  await ($.tool as any).call({ tool: "SendMessage", tool_use_id: "sm1", args: { to: "worker" } });
+
+  // Grep and Edit surface previously promoted rules (with default auto mode after bad JSON + denied env.get)
+  const grepDesc = await $.tool.describe({ tool: "Grep", description: "Core Grep", provider: core });
+  expect(grepDesc.isDeferred).toBe(false);
+  expect(grepDesc.description).toContain("Learned hook rules: Pass explicit path or glob when grepping large repos.");
+
+  const editDesc = await $.tool.describe({ tool: "Edit", description: "Core Edit", provider: core });
+  expect(editDesc.isDeferred).toBe(false);
+  expect(editDesc.description).toContain("Shell or grep output");
+  expect(editDesc.description).toContain("Learned hook rules: Read file before editing | never guess line offsets.");
+
+  // Glob has no promoted rule -> remains untouched
+  expect(await $.tool.describe({ tool: "Glob", description: "Core Glob", provider: core })).toEqual({
+    description: "Core Glob",
+    isDeferred: false,
+  });
 });
 
 export { DEFERRED_HINTS, EAGER_HINTS };
